@@ -94,7 +94,12 @@ func (s *CheckInService) CheckOut(ctx context.Context, actor model.User, activit
 		return model.CheckIn{}, err
 	}
 	_ = s.audit.Log(ctx, actor.ID, model.AuditCheckOut, "checkin", saved.ID, act.Title)
-	_, _ = s.autoDraftHours(ctx, act, saved)
+	// 签退成功后自动草拟工时；此前以 _, _ 丢弃 autoDraftHours 的返回值，即便
+	// CreateHour/UpdateHour 失败，CheckOut 仍返回 saved, nil，调用方误以为工时已生成。
+	// 现把错误向上抛出：工时草拟失败时接口不再返回成功。
+	if _, err := s.autoDraftHours(ctx, act, saved); err != nil {
+		return model.CheckIn{}, err
+	}
 	return saved, nil
 }
 

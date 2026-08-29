@@ -56,6 +56,18 @@ type checkOutBarrierStore struct {
 	release chan struct{}
 }
 
+// failingCreateHourStore 让 CreateHour 返回注入的错误，用于复现「签退后自动工时
+// 创建失败」场景：CheckOut 此前以 _, _ 丢弃 autoDraftHours 的错误，即便工时草拟
+// 失败也照常返回 saved, nil。修复后该错误必须向上抛出。
+type failingCreateHourStore struct {
+	store.Store
+	err error
+}
+
+func (s *failingCreateHourStore) CreateHour(ctx context.Context, h model.HourRecord) (model.HourRecord, error) {
+	return model.HourRecord{}, s.err
+}
+
 // signupApprovalBarrierStore 在 ReserveSignupApproval（修复后的原子写入点）上设置同步屏障，
 // 让并发审批请求都抵达决策临界区后再同时放行，最大化竞态窗口以稳定复现超额录取。
 type signupApprovalBarrierStore struct {
@@ -720,6 +732,38 @@ func TestConcurrentCheckOutTransitionsOnce(t *testing.T) {
 	}
 	if len(hourLedgers) != 0 {
 		t.Fatalf("concurrent check-out hour_ledgers=%d; want 0 (draft does not post ledger)", len(hourLedgers))
+	}
+}
+
+// TestCheckOutFailsWhenAutoDraftHoursFails 验证签退后自动工时草拟失败时，CheckOut
+// 不再返回成功，而是把 autoDraftHours 的错误向上抛出。此前 CheckOut 以 _, _ 丢弃
+// autoDraftHours 的返回值，即便 CreateHour 失败也照常返回 saved, nil，调用方误以为
+// 工时已生成；修复后工时草拟失败即视为签退流程失败。
+func TestCheckOutFailsWhenAutoDraftHoursFails(t *testing.T) {
+	start := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	now := start.Add(90 * time.Minute)
+	base := store.NewMemoryStore(nil, nil)
+	hasher := auth.NewPasswordHasher()
+	ctx := context.Background()
+	org := mustUser(t, base, hasher, "autodraft-org", "org123x", model.RoleOrganizer)
+	vol := mustUser(t, base, hasher, "autodraft-vol", "pass123", model.RoleVolunteer)
+	act, err := base.CreateActivity(ctx, model.Activity{OrganizerID: org.ID, Title: "签退自动工时失败活动", Capacity: 5, StartAt: start, EndAt: start.Add(2 * time.Hour), PlannedMinutes: 120, CheckOutGrace: 60, Status: model.ActivityInProgress, CreatedAt: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signup, err := base.CreateSignup(ctx, model.Signup{ActivityID: act.ID, VolunteerID: vol.ID, Status: model.SignupApproved, CreatedAt: start.Add(-time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.CreateCheckIn(ctx, model.CheckIn{ActivityID: act.ID, VolunteerID: vol.ID, SignupID: signup.ID, CheckInAt: start, CreatedAt: start}); err != nil {
+		t.Fatal(err)
+	}
+	draftErr := model.ErrInternal
+	svc := NewServices(&failingCreateHourStore{Store: base, err: draftErr}, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: now}, 3)
+
+	_, checkOutErr := svc.CheckIn.CheckOut(ctx, vol, act.ID)
+	if !errors.Is(checkOutErr, draftErr) {
+		t.Fatalf("check-out error=%v; want %v (auto-draft failure must propagate)", checkOutErr, draftErr)
 	}
 }
 
